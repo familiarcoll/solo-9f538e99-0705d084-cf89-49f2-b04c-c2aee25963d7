@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import asyncio
+import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -17,6 +17,7 @@ from .engine import (
     QUEUE_MIN,
     SWITCHES,
     RingEngine,
+    RingError,
     ValidationError,
     build_sample_engine,
 )
@@ -24,7 +25,11 @@ from .engine import (
 STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
 
 _engine: RingEngine | None = None
-_engine_lock = asyncio.Lock()
+# Serializes engine replacement (reset / run-sample) against ticks.  Plain
+# threading.Lock because the tick endpoints are synchronous and run in the
+# worker threadpool; a tick that is blocked on a paused UDP receive never holds
+# this lock, so /api/state and /api/submit stay responsive meanwhile.
+_engine_lock = threading.Lock()
 
 
 @asynccontextmanager
@@ -55,6 +60,16 @@ class SubmitRequest(BaseModel):
     frame_id: str | None = Field(default=None, max_length=128, description="可选帧编号")
 
 
+class PauseRequest(BaseModel):
+    egress: int = Field(..., ge=0, lt=N_SWITCHES, description="出口交换机下标 0/1/2")
+
+
+class ResumeRequest(BaseModel):
+    egress: int | None = Field(
+        default=None, ge=0, lt=N_SWITCHES, description="出口下标；留空表示继续当前等待的出口"
+    )
+
+
 def _require_engine() -> RingEngine:
     if _engine is None:
         raise HTTPException(status_code=409, detail="请先初始化演练")
@@ -66,6 +81,20 @@ def _get_engine() -> RingEngine:
     if _engine is None:
         _engine = build_sample_engine()
     return _engine
+
+
+def _require_tick_idle(engine: RingEngine) -> None:
+    """Reject any request that would start or replace a tick while one runs.
+
+    Checked *before* taking :data:`_engine_lock` so a caller never queues
+    behind a tick blocked on a paused receive: single-step and continuous
+    driving both get an immediate 409 while the operator keeps full access to
+    ``/api/state`` and ``/api/submit``.
+    """
+    with engine.lock:
+        active = engine.tick_active
+    if active:
+        raise HTTPException(status_code=409, detail="当前拍尚未走完，不能再开一拍")
 
 
 def _snapshot(engine: RingEngine, include_trace: bool = True) -> dict[str, Any]:
@@ -96,11 +125,13 @@ def state() -> dict[str, Any]:
 
 
 @app.post("/api/reset")
-async def reset(req: ResetRequest) -> dict[str, Any]:
+def reset(req: ResetRequest) -> dict[str, Any]:
     global _engine
     if len(req.queues) != N_SWITCHES:
         raise HTTPException(status_code=400, detail="queues 必须包含 3 个容量")
-    async with _engine_lock:
+    if _engine is not None:
+        _require_tick_idle(_engine)
+    with _engine_lock:
         try:
             new_engine = (
                 build_sample_engine(queues=req.queues)
@@ -116,33 +147,63 @@ async def reset(req: ResetRequest) -> dict[str, Any]:
 
 
 @app.post("/api/submit")
-async def submit(req: SubmitRequest) -> dict[str, Any]:
+def submit(req: SubmitRequest) -> dict[str, Any]:
+    # No _engine_lock: a tick blocked on a paused receive must not stop the
+    # operator from submitting frames.  Frames only enter the pending list,
+    # which the in-flight tick does not mutate until its commit phase.
     engine = _require_engine()
-    async with _engine_lock:
-        with engine.lock:
-            try:
-                frame = engine.submit(req.source, req.body, frame_id=req.frame_id)
-            except ValidationError as exc:
-                raise HTTPException(status_code=400, detail=str(exc)) from exc
-            return {
-                "frame": frame.to_dict(),
-                "pending": [len(p) for p in engine.pending],
-            }
+    with engine.lock:
+        try:
+            frame = engine.submit(req.source, req.body, frame_id=req.frame_id)
+        except ValidationError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {
+            "frame": frame.to_dict(),
+            "pending": [len(p) for p in engine.pending],
+        }
+
+
+@app.post("/api/pause")
+def pause(req: PauseRequest) -> dict[str, Any]:
+    """Arm a one-shot pause: the egress' next receive stops before recvfrom."""
+    engine = _require_engine()
+    with engine.lock:
+        try:
+            status = engine.arm_pause(req.egress)
+        except ValidationError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"pause": status, "state": _snapshot(engine)}
+
+
+@app.post("/api/resume")
+def resume(req: ResumeRequest) -> dict[str, Any]:
+    """Release the blocked receive (or disarm an armed but untriggered pause)."""
+    engine = _require_engine()
+    try:
+        status = engine.resume_pause(req.egress)
+    except ValidationError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return {"pause": status, "state": _snapshot(engine)}
 
 
 @app.post("/api/tick")
-async def tick(steps: int = 1) -> dict[str, Any]:
+def tick(steps: int = 1) -> dict[str, Any]:
     """Advance the ring. ``steps`` may be 1..20 (single-step UI uses 1)."""
     if not (1 <= steps <= 20):
         raise HTTPException(status_code=400, detail="steps 必须在 1..20")
     engine = _require_engine()
+    _require_tick_idle(engine)
     reports = []
-    async with _engine_lock:
+    with _engine_lock:
         for _ in range(steps):
             with engine.lock:
                 if not engine.has_work():
                     break
+            try:
                 report = engine.tick()
+            except RingError as exc:
+                # Another tick is still in flight (e.g. a paused receive).
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
             reports.append(report.to_dict())
             if report.stalled:
                 break
@@ -151,7 +212,7 @@ async def tick(steps: int = 1) -> dict[str, Any]:
 
 
 @app.post("/api/run-sample")
-async def run_sample(
+def run_sample(
     max_ticks: int = 8, queues: list[int] | None = None
 ) -> dict[str, Any]:
     """Reset the built-in sample and run it until done or ``max_ticks``."""
@@ -159,7 +220,9 @@ async def run_sample(
     if not (1 <= max_ticks <= 200):
         raise HTTPException(status_code=400, detail="max_ticks 必须在 1..200")
     caps = queues if queues is not None else [2, 2, 2]
-    async with _engine_lock:
+    if _engine is not None:
+        _require_tick_idle(_engine)
+    with _engine_lock:
         try:
             new_engine = build_sample_engine(queues=caps)
         except ValidationError as exc:
@@ -169,13 +232,14 @@ async def run_sample(
         _engine = new_engine
         with _engine.lock:
             reports = []
-            for _ in range(max_ticks):
+        for _ in range(max_ticks):
+            with _engine.lock:
                 if not _engine.has_work():
                     break
-                report = _engine.tick()
-                reports.append(report.to_dict())
-                if report.stalled:
-                    break
+            report = _engine.tick()
+            reports.append(report.to_dict())
+            if report.stalled:
+                break
         snap = _snapshot(_engine)
     within = snap["done"] and len(reports) <= 8
     return {

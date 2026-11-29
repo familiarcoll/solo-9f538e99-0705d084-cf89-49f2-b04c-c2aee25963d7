@@ -105,6 +105,19 @@
   .legend { display: flex; gap: 14px; color: var(--muted); font-size: 11.5px; margin-top: 6px; flex-wrap: wrap; }
   .dot { width: 9px; height: 9px; border-radius: 2px; display: inline-block; margin-right: 4px; }
   code { color: #b9d7ea; }
+  .armed-pill {
+    display: inline-block; padding: 2px 9px; margin: 2px 4px 2px 0; border-radius: 11px;
+    font-size: 12px; border: 1px solid #8a6325; color: #f0c684; background: #33291a; cursor: pointer;
+  }
+  .wait-banner {
+    margin-top: 12px; padding: 12px 14px; border-radius: 9px; display: none;
+    border: 1px solid #8a6325; background: #2e2617; color: #f2d9a8;
+  }
+  .wait-banner.show { display: block; }
+  .wait-banner .big { font-size: 14.5px; font-weight: 600; margin-bottom: 4px; }
+  .wait-banner button { background: #5a3f17; border-color: #8a6325; margin-top: 8px; }
+  .blink { animation: blink 1.1s steps(2, start) infinite; }
+  @keyframes blink { to { visibility: hidden; } }
 </style>
 </head>
 <body>
@@ -137,6 +150,23 @@
       <input id="fbody" class="body" placeholder="帧正文">
       <button id="btnSubmit">提交帧</button>
       <button id="btnStep" class="step">单步推进一拍</button>
+    </div>
+    <div class="row" style="margin-top:10px">
+      <label>暂停出口
+        <select id="pauseSel">
+          <option value="0">sw-a</option>
+          <option value="1">sw-b</option>
+          <option value="2">sw-c</option>
+        </select>
+      </label>
+      <button id="btnArm">该出口下一拍收包前暂停（一次性）</button>
+      <span id="armedList" class="kv"></span>
+    </div>
+    <div id="waitBanner" class="wait-banner">
+      <div class="big"><span class="blink">●</span> 正在等待 <b id="waitEgress">-</b> 收包（已暂停在读取数据报前）</div>
+      <div class="kv" id="waitDetail">-</div>
+      <div class="kv" style="margin-top:4px">数据报已在本地 UDP 内核缓冲，点继续后照常 <code>recvfrom</code> 实收；等待期间可继续刷新与提交帧，新帧最早下一拍入队。</div>
+      <button id="btnResume">继续收包</button>
     </div>
     <div id="err" class="err"></div>
     <div class="hint">
@@ -336,8 +366,94 @@ function render(state) {
     `<span class="qframe">${esc(f.id)} <small>${esc(f.source_name)}</small></span>`
   ).join("") || `<span class="kv">尚未交付</span>`;
 
-  $("btnStep").disabled = done && state.submitted_count > 0;
-  $("btnDrain").disabled = done;
+  renderPause(state);
+}
+
+function renderPause(state) {
+  const pause = state.pause || {};
+  const active = !!pause.tick_active;
+  const pausedE = pause.paused_egress;
+  const banner = $("waitBanner");
+
+  // armed but not yet triggered break points (one-shot per egress)
+  const armedNames = pause.armed_names || [];
+  $("armedList").innerHTML = armedNames.length
+    ? "待触发：" + armedNames.map((n, idx) =>
+        `<span class="armed-pill" data-egress="${pause.armed[idx]}" title="点击取消">${esc(n)} ✕</span>`).join("")
+    : "";
+  $("armedList").querySelectorAll(".armed-pill").forEach(el => {
+    el.onclick = () => doResume(parseInt(el.dataset.egress, 10));
+  });
+  $("btnArm").disabled = active;
+
+  if (pausedE !== null && pausedE !== undefined) {
+    banner.classList.add("show");
+    const f = pause.paused_frame || {};
+    $("waitEgress").textContent = pause.paused_egress_name || SRC[pausedE];
+    const hopText = pause.paused_hop === 2 ? "第二跳（交付）" : "第一跳";
+    $("waitDetail").innerHTML =
+      `第 <b>${pause.paused_tick}</b> 拍 ・ ${esc(pause.paused_from_name)} → ${esc(pause.paused_egress_name)}` +
+      ` ・ ${hopText} ・ 帧 <code>${esc(f.id || "")}</code>`;
+  } else {
+    banner.classList.remove("show");
+  }
+
+  // While a tick is in flight (including a blocked receive) no new tick can
+  // be opened; submitting and refreshing stay available.
+  const done = state.done;
+  $("btnStep").disabled = active || (done && state.submitted_count > 0);
+  $("btnDrain").disabled = active || done;
+  $("btnReset").disabled = active;
+  $("btnSample").disabled = active;
+  $("btnResume").disabled = pausedE === null || pausedE === undefined;
+
+  if (active) {
+    const st = $("statusPill");
+    st.className = "pill bad";
+    st.textContent = (pausedE !== null && pausedE !== undefined)
+      ? `等待 ${pause.paused_egress_name} 收包`
+      : "推进中";
+  }
+}
+
+async function doArm() {
+  clearErr();
+  const egress = parseInt($("pauseSel").value, 10);
+  try {
+    const out = await api("/api/pause", {
+      method: "POST", headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({egress}),
+    });
+    render(out.state);
+  } catch (e) { showErr(e); }
+}
+
+async function doResume(egress) {
+  clearErr();
+  try {
+    const out = await api("/api/resume", {
+      method: "POST", headers: {"Content-Type": "application/json"},
+      body: JSON.stringify(egress === undefined ? {} : {egress}),
+    });
+    render(out.state);
+    // The released tick may still be finishing its commit; poll once shortly.
+    schedulePoll();
+  } catch (e) { showErr(e); }
+}
+
+// Lightweight auto-refresh while a tick is in flight (e.g. a blocked
+// receive), so the page reflects the waiting egress without manual refresh.
+let pollTimer = null;
+function schedulePoll() {
+  if (pollTimer) return;
+  pollTimer = setTimeout(async () => {
+    pollTimer = null;
+    try {
+      const state = await api("/api/state");
+      render(state);
+      if (state.pause && state.pause.tick_active) schedulePoll();
+    } catch (e) { /* keep UI usable; next manual action retries */ }
+  }, 800);
 }
 
 async function refresh() {
@@ -384,6 +500,7 @@ $("btnSample").onclick = async () => {
 
 $("btnDrain").onclick = async () => {
   clearErr();
+  schedulePoll();
   try {
     let guard = 0;
     while (guard++ < 30) {
@@ -414,12 +531,16 @@ $("btnSubmit").onclick = async () => {
 
 $("btnStep").onclick = async () => {
   clearErr();
+  schedulePoll();
   try {
     const out = await api("/api/tick?steps=1", {method: "POST"});
     render(out.state);
     if (out.reports[0] && out.reports[0].stalled) showErr(new Error("本拍没有任何帧前进，请检查状态"));
   } catch (e) { showErr(e); }
 };
+
+$("btnArm").onclick = doArm;
+$("btnResume").onclick = () => doResume();
 
 $("btnTraceFollow").onclick = () => {
   followTrace = !followTrace;

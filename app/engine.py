@@ -83,6 +83,11 @@ MAX_FRAMES_PER_TICK_PER_EGRESS = 1
 # ticks and keeps the ring free of cyclic waits.
 ADMISSION_WINDOW = 1
 
+# How long a tick may sit blocked before a receive (waiting for the operator
+# to click "继续收包") before it fails loudly.  Overridable via the
+# DRILL_PAUSE_TIMEOUT environment variable (seconds).
+DEFAULT_PAUSE_TIMEOUT = float(os.environ.get("DRILL_PAUSE_TIMEOUT", "300"))
+
 
 class RingError(Exception):
     """Base error for ring operations."""
@@ -196,6 +201,7 @@ class RingEngine:
         base_port: int = 0,
         udp: bool = True,
         admission_window: int = ADMISSION_WINDOW,
+        pause_timeout: float = DEFAULT_PAUSE_TIMEOUT,
     ) -> None:
         caps = list(queues) if queues is not None else [2, 2, 2]
         if len(caps) != N_SWITCHES:
@@ -227,6 +233,25 @@ class RingEngine:
         self.history: list[dict[str, Any]] = []
         self._rr = 0  # round-robin start for admission ordering
 
+        # ------------------------------------------------------------------
+        # receive-pause machinery and tick gate
+        # ------------------------------------------------------------------
+        # Egresses whose *next* receive must pause right before recvfrom.
+        self.pause_armed: set[int] = set()
+        # The egress currently blocked waiting for "继续收包", if any.
+        self.paused_egress: int | None = None
+        # Frame the blocked receive is about to read (datagram already sent).
+        self.paused_frame: Frame | None = None
+        self.paused_tick: int | None = None
+        self.paused_hop: int | None = None
+        self.paused_from: int | None = None
+        self._resume_event: threading.Event | None = None
+        # Only one tick at a time; submit/state keep working while a tick is
+        # blocked because the blocking receive happens *outside* self.lock.
+        self.tick_gate = threading.Lock()
+        self.tick_active = False
+        self.pause_timeout = pause_timeout
+
         self._sockets: list[tuple[socket.socket, int]] = []
         if self.udp_enabled:
             self._open_sockets(base_port)
@@ -252,6 +277,68 @@ class RingEngine:
         for sock, _ in self._sockets:
             sock.close()
         self._sockets.clear()
+
+    # ------------------------------------------------------------------
+    # receive pause control
+    # ------------------------------------------------------------------
+    def arm_pause(self, egress: int) -> dict[str, Any]:
+        """Arm a one-shot pause on egress ``egress``'s next receive.
+
+        The next tick whose first datagram lands on that egress stops after
+        ``sendto`` and before ``recvfrom``; state keeps showing the previous
+        complete tick until :meth:`resume_pause` releases it.
+        """
+        if not isinstance(egress, int) or not (0 <= egress < N_SWITCHES):
+            raise ValidationError("egress must be 0, 1 or 2")
+        with self.lock:
+            self.pause_armed.add(egress)
+            return self.pause_status()
+
+    def resume_pause(self, egress: int | None = None) -> dict[str, Any]:
+        """Release a blocked receive (or disarm a waiting break point)."""
+        with self.lock:
+            if egress is not None and (
+                not isinstance(egress, int) or not (0 <= egress < N_SWITCHES)
+            ):
+                raise ValidationError("egress must be 0, 1 or 2")
+            event = self._resume_event
+            if event is not None and (egress is None or self.paused_egress == egress):
+                self.paused_egress = None
+                self.paused_frame = None
+                self.paused_tick = None
+                self.paused_hop = None
+                self.paused_from = None
+                self._resume_event = None
+                status = self.pause_status()
+            elif egress is not None and egress in self.pause_armed:
+                self.pause_armed.discard(egress)
+                status = self.pause_status()
+            else:
+                raise ValidationError("该出口当前没有等待中的收包")
+        if event is not None:
+            event.set()
+        return status
+
+    def pause_status(self) -> dict[str, Any]:
+        """Snapshot of pause / tick-gate state (caller holds self.lock)."""
+        return {
+            "armed": sorted(self.pause_armed),
+            "armed_names": [SWITCHES[i] for i in sorted(self.pause_armed)],
+            "paused_egress": self.paused_egress,
+            "paused_egress_name": (
+                SWITCHES[self.paused_egress]
+                if self.paused_egress is not None
+                else None
+            ),
+            "paused_frame": self.paused_frame.to_dict() if self.paused_frame else None,
+            "paused_tick": self.paused_tick,
+            "paused_hop": self.paused_hop,
+            "paused_from": self.paused_from,
+            "paused_from_name": (
+                SWITCHES[self.paused_from] if self.paused_from is not None else None
+            ),
+            "tick_active": self.tick_active,
+        }
 
     def _send_hop(
         self, frm: int, to: int, frame: Frame, hop: int | None = None
@@ -283,6 +370,34 @@ class RingEngine:
         tx = self._sockets[frm][0]
         rx = self._sockets[to][0]
         tx.sendto(payload, (self.host, self.ports[to]))
+
+        # Optional one-shot break point: the operator can make the next
+        # receive of egress ``to`` stop here.  The datagram has already left
+        # the sender and is buffered by the kernel on the receiver; the pause
+        # happens *before* recvfrom reads it, with no engine state held.
+        event: threading.Event | None = None
+        with self.lock:
+            if to in self.pause_armed:
+                self.pause_armed.discard(to)
+                self.paused_egress = to
+                self.paused_frame = frame
+                self.paused_tick = self.tick_no + 1
+                self.paused_hop = hop
+                self.paused_from = frm
+                self._resume_event = event = threading.Event()
+        if event is not None:
+            if not event.wait(timeout=self.pause_timeout):
+                with self.lock:
+                    self.paused_egress = None
+                    self.paused_frame = None
+                    self.paused_tick = None
+                    self.paused_hop = None
+                    self.paused_from = None
+                    self._resume_event = None
+                raise TimeoutError(
+                    f"等待出口 {SWITCHES[to]} 继续收包超时（{self.pause_timeout}s）"
+                )
+
         data, addr = rx.recvfrom(65535)
         echoed = json.loads(data.decode("utf-8"))
         if (
@@ -333,139 +448,226 @@ class RingEngine:
     # ------------------------------------------------------------------
     # tick
     # ------------------------------------------------------------------
+    def _plan_tick(
+        self,
+    ) -> tuple[
+        int,
+        list[tuple[int, Frame]],
+        list[tuple[int, int, Frame]],
+        list[tuple[int, int, Frame]],
+        list[int],
+        int,
+    ]:
+        """Plan the next tick without mutating any engine state.
+
+        Returns ``(tick_no, admits, deliveries, first_hops, reserved, new_rr)``.
+        Movement is planned against a *virtual* post-admission view because the
+        original rules let a freshly admitted frame take its first hop in the
+        same tick.  Nothing here changes pending lists or queues, so while the
+        tick later blocks on a UDP receive the visible state is still the
+        previous complete tick.
+        """
+        total_slots = sum(self.caps)
+        occupancy = sum(len(q) for q in self.queues)
+        admits: list[tuple[int, Frame]] = []
+        for offset in range(N_SWITCHES):
+            s = (self._rr + offset) % N_SWITCHES
+            if not self.pending[s]:
+                continue
+            if self._outstanding(s) >= self.admission_window:
+                continue
+            if self.queues[s]:
+                # empty-only admission: never inject next to a frame that
+                # is itself waiting for the same egress.
+                continue
+            if occupancy + 1 > total_slots - 1:
+                # always keep one slot free across the ring
+                continue
+            admits.append((s, self.pending[s][0]))
+            occupancy += 1
+        new_rr = (self._rr + 1) % N_SWITCHES
+        admit_by = dict(admits)
+
+        def vhead(i: int) -> Frame | None:
+            if i in admit_by:
+                return admit_by[i]  # freshly admitted, hops == 0
+            return self.queues[i][0] if self.queues[i] else None
+
+        def vlen(i: int) -> int:
+            return len(self.queues[i]) + (1 if i in admit_by else 0)
+
+        # Delivery is possible for a front frame that already made its first
+        # hop.  Final hops do not need target capacity, so plan them first and
+        # use their departure as capacity credit for first hops that target
+        # the same egress.
+        delivery_queues: set[int] = set()
+        for i in range(N_SWITCHES):
+            head = vhead(i)
+            if head is not None and head.hops == HOP_LIMIT - 1:
+                delivery_queues.add(i)
+
+        reserved = [0] * N_SWITCHES
+        first_hops: list[tuple[int, int, Frame]] = []
+        for i in range(N_SWITCHES):
+            if i in delivery_queues:
+                continue
+            frame = vhead(i)
+            if frame is None or frame.hops != 0:
+                continue
+            j = (i + 1) % N_SWITCHES
+            credit = 1 if j in delivery_queues else 0
+            if self.caps[j] - vlen(j) + credit - reserved[j] > 0:
+                reserved[j] += 1
+                first_hops.append((i, j, frame))
+
+        deliveries = [
+            (i, (i + 1) % N_SWITCHES, vhead(i)) for i in sorted(delivery_queues)
+        ]
+        return self.tick_no + 1, admits, deliveries, first_hops, reserved, new_rr
+
     def tick(self) -> TickReport:
-        """Advance the ring by one tick and return what happened."""
-        with self.lock:
-            self.tick_no += 1
-            report = TickReport(tick=self.tick_no)
-            events: list[Event] = []
+        """Advance the ring by one tick and return what happened.
 
-            total_slots = sum(self.caps)
-            # --- admission -------------------------------------------
-            occupancy = sum(len(q) for q in self.queues)
-            for offset in range(N_SWITCHES):
-                s = (self._rr + offset) % N_SWITCHES
-                if not self.pending[s]:
-                    continue
-                if self._outstanding(s) >= self.admission_window:
-                    continue
-                if self.queues[s]:
-                    # empty-only admission: never inject next to a frame that
-                    # is itself waiting for the same egress.
-                    continue
-                if occupancy + 1 > total_slots - 1:
-                    # always keep one slot free across the ring
-                    continue
-                frame = self.pending[s].pop(0)
-                self.queues[s].append(frame)
-                occupancy += 1
-                report.admitted.append(frame.id)
-                events.append(
-                    Event(
-                        tick=self.tick_no,
-                        kind="admit",
-                        frame_id=frame.id,
-                        source=frame.source,
-                        seq=frame.seq,
-                        frm=s,
-                        to=s,
-                        hop=0,
-                        body=frame.body,
-                    )
+        Three phases:
+
+        1. **plan** under :attr:`lock` — read-only, state stays on the previous
+           complete tick;
+        2. **execute** the real UDP crossings *without* the lock, which is what
+           allows a receive to pause before ``recvfrom`` while the operator
+           keeps submitting frames and refreshing state;
+        3. **commit** under the lock — all planned admissions/movements land in
+           one step, so the state never shows a half-finished tick.
+
+        A second tick cannot start while one is in progress (the gate raises
+        :class:`RingError`), covering both single-step and continuous driving.
+        """
+        if not self.tick_gate.acquire(blocking=False):
+            raise RingError("当前拍尚未走完，不能再开一拍")
+        try:
+            with self.lock:
+                plan = self._plan_tick()
+                self.tick_active = True
+            try:
+                _, _, deliveries, first_hops, _, _ = plan
+                for i, j, frame in deliveries:
+                    # A final hop is a real frame crossing a real link; it is
+                    # only committed after the datagram is received.
+                    self._send_hop(i, j, frame, hop=HOP_LIMIT)
+                for i, j, frame in first_hops:
+                    self._send_hop(i, j, frame, hop=1)
+            except BaseException:
+                with self.lock:
+                    self.tick_active = False
+                raise
+            with self.lock:
+                try:
+                    return self._commit_tick(plan)
+                finally:
+                    self.tick_active = False
+        finally:
+            self.tick_gate.release()
+
+    def _commit_tick(
+        self,
+        plan: tuple[
+            int,
+            list[tuple[int, Frame]],
+            list[tuple[int, int, Frame]],
+            list[tuple[int, int, Frame]],
+            list[int],
+            int,
+        ],
+    ) -> TickReport:
+        """Apply a planned tick to the real state (caller holds self.lock)."""
+        tick_num, admits, deliveries, first_hops, reserved, new_rr = plan
+        report = TickReport(tick=tick_num)
+        events: list[Event] = []
+
+        # --- admission (planned against the same pending heads) -------
+        for s, frame in admits:
+            if not self.pending[s] or self.pending[s][0] is not frame:
+                raise RuntimeError("接纳计划与当前待发队列不一致")
+            self.pending[s].pop(0)
+            self.queues[s].append(frame)
+            report.admitted.append(frame.id)
+            events.append(
+                Event(
+                    tick=tick_num,
+                    kind="admit",
+                    frame_id=frame.id,
+                    source=frame.source,
+                    seq=frame.seq,
+                    frm=s,
+                    to=s,
+                    hop=0,
+                    body=frame.body,
                 )
-            self._rr = (self._rr + 1) % N_SWITCHES
+            )
+        self._rr = new_rr
 
-            # --- plan movements --------------------------------------
-            # Delivery is possible for a front frame that already made its
-            # first hop.  Final hops do not need target capacity, so plan
-            # them first and use their departure as capacity credit for
-            # first hops that target the same egress.
-            delivery_queues: set[int] = set()
-            for i in range(N_SWITCHES):
-                if self.queues[i] and self.queues[i][0].hops == HOP_LIMIT - 1:
-                    delivery_queues.add(i)
-
-            reserved = [0] * N_SWITCHES
-            first_plan: list[tuple[int, Frame]] = []
-            for i in range(N_SWITCHES):
-                if i in delivery_queues or not self.queues[i]:
-                    continue
-                frame = self.queues[i][0]
-                if frame.hops != 0:
-                    continue
-                j = (i + 1) % N_SWITCHES
-                credit = 1 if j in delivery_queues else 0
-                if self.caps[j] - len(self.queues[j]) + credit - reserved[j] > 0:
-                    reserved[j] += 1
-                    first_plan.append((i, frame))
-
-            # --- execute: deliveries (second hop) --------------------
-            for i in sorted(delivery_queues):
-                frame = self.queues[i][0]
-                j = (i + 1) % N_SWITCHES
-                # A final hop is a real frame crossing a real link; it is
-                # only committed after the datagram is received.
-                self._send_hop(i, j, frame, hop=HOP_LIMIT)
-                self.queues[i].pop(0)
-                frame.hops = HOP_LIMIT
-                self.delivered.append(frame)
-                self.delivered_ids.add(frame.id)
-                self.delivered_seq[frame.source].append(frame)
-                report.progressed = True
-                events.append(
-                    Event(
-                        tick=self.tick_no,
-                        kind="deliver",
-                        frame_id=frame.id,
-                        source=frame.source,
-                        seq=frame.seq,
-                        frm=i,
-                        to=j,
-                        hop=HOP_LIMIT,
-                        body=frame.body,
-                    )
+        # --- deliveries (second hop), datagrams already received ------
+        for i, j, frame in deliveries:
+            if not self.queues[i] or self.queues[i][0] is not frame:
+                raise RuntimeError("交付计划与当前出口队列不一致")
+            self.queues[i].pop(0)
+            frame.hops = HOP_LIMIT
+            self.delivered.append(frame)
+            self.delivered_ids.add(frame.id)
+            self.delivered_seq[frame.source].append(frame)
+            report.progressed = True
+            events.append(
+                Event(
+                    tick=tick_num,
+                    kind="deliver",
+                    frame_id=frame.id,
+                    source=frame.source,
+                    seq=frame.seq,
+                    frm=i,
+                    to=j,
+                    hop=HOP_LIMIT,
+                    body=frame.body,
                 )
+            )
 
-            # --- execute: first hops ---------------------------------
-            for i, frame in first_plan:
-                j = (i + 1) % N_SWITCHES
-                if not self.queues[i] or self.queues[i][0] is not frame:
-                    continue
-                if len(self.queues[j]) >= self.caps[j]:
-                    # Lost the race to a delivery that did not actually
-                    # happen; frame stays put and the reservation is moot.
-                    continue
-                self._send_hop(i, j, frame, hop=1)
-                self.queues[i].pop(0)
-                frame.hops = 1
-                self.queues[j].append(frame)
-                report.progressed = True
-                events.append(
-                    Event(
-                        tick=self.tick_no,
-                        kind="hop",
-                        frame_id=frame.id,
-                        source=frame.source,
-                        seq=frame.seq,
-                        frm=i,
-                        to=j,
-                        hop=1,
-                        body=frame.body,
-                    )
+        # --- first hops, datagrams already received -------------------
+        for i, j, frame in first_hops:
+            if not self.queues[i] or self.queues[i][0] is not frame:
+                continue
+            if len(self.queues[j]) >= self.caps[j]:
+                # Lost the race to a delivery that did not actually happen;
+                # frame stays put and the reservation is moot.
+                continue
+            self.queues[i].pop(0)
+            frame.hops = 1
+            self.queues[j].append(frame)
+            report.progressed = True
+            events.append(
+                Event(
+                    tick=tick_num,
+                    kind="hop",
+                    frame_id=frame.id,
+                    source=frame.source,
+                    seq=frame.seq,
+                    frm=i,
+                    to=j,
+                    hop=1,
+                    body=frame.body,
                 )
+            )
 
-            # --- bookkeeping -----------------------------------------
-            report.events = events
-            report.reserved = reserved
-            report.occupancy = [len(q) for q in self.queues]
-            report.pending = [len(p) for p in self.pending]
-            report.delivered_total = len(self.delivered)
-            self.events_log.extend(events)
-            if not report.progressed and self.has_work():
-                report.stalled = True
-            self.report = report
-            self.history.append(report.to_dict())
-            return report
+        # --- bookkeeping ----------------------------------------------
+        report.events = events
+        report.reserved = reserved
+        report.occupancy = [len(q) for q in self.queues]
+        report.pending = [len(p) for p in self.pending]
+        report.delivered_total = len(self.delivered)
+        self.tick_no = tick_num
+        self.events_log.extend(events)
+        if not report.progressed and self.has_work():
+            report.stalled = True
+        self.report = report
+        self.history.append(report.to_dict())
+        return report
 
     def has_work(self) -> bool:
         return (
@@ -515,6 +717,7 @@ class RingEngine:
                 "frame_order": dict(self.frame_order),
                 "admission_window": self.admission_window,
                 "udp_ports": self.ports,
+                "pause": self.pause_status(),
                 "last_report": self.report.to_dict() if self.report else None,
                 "history": self.history,
             }

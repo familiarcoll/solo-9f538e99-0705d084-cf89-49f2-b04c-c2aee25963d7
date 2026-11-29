@@ -1,11 +1,13 @@
 import itertools
 import random
+import threading
 
 import pytest
 
 from app.engine import (
     HOP_LIMIT,
     N_SWITCHES,
+    RingError,
     SWITCHES,
     Frame,
     RingEngine,
@@ -258,3 +260,196 @@ def test_snapshot_shape():
     assert snap["last_report"]["tick"] == 1
     assert snap["last_report"]["reserved"] == [1, 1, 1]
     assert len(snap["history"]) == 1
+
+
+# ---------------------------------------------------------------------------
+# receive-pause machinery
+# ---------------------------------------------------------------------------
+def _wait_until(condition, timeout=5.0):
+    deadline = threading.Event()
+    deadline.wait(0.01)
+    for _ in range(int(timeout * 100)):
+        if condition():
+            return
+        threading.Event().wait(0.01)
+    raise AssertionError("condition not met before timeout")
+
+
+def test_pause_blocks_before_recv_and_state_keeps_last_full_tick():
+    engine = build_sample_engine(udp=True, pause_timeout=10)
+    # Tick 1 completes normally: three first hops.
+    engine.tick()
+    assert engine.tick_no == 1
+
+    # Arm a one-shot pause on sw-b's receive (egress 1).  Tick 2 is a pure
+    # delivery tick; whichever crossing hits egress 1 first blocks there.
+    status = engine.arm_pause(1)
+    assert status["armed"] == [1]
+    assert status["paused_egress"] is None
+
+    done = threading.Event()
+    box = {}
+
+    def run_tick():
+        box["report"] = engine.tick()
+        done.set()
+
+    t = threading.Thread(target=run_tick, daemon=True)
+    t.start()
+    _wait_until(lambda: engine.snapshot()["pause"]["paused_egress"] == 1)
+
+    with engine.lock:
+        pause = engine.pause_status()
+        assert pause["paused_egress"] == 1
+        # After tick 1, sw-a's own queue holds C1 (it received C1's first
+        # hop); sw-a -> sw-b is therefore the delivery crossing into egress 1.
+        assert pause["paused_from"] == 0
+        assert pause["paused_frame"]["hops"] == 1
+        assert pause["paused_hop"] == 2
+        assert pause["paused_tick"] == 2
+        # The in-flight tick must not be observable: still the previous tick.
+        assert engine.tick_no == 1
+        assert engine.snapshot()["tick"] == 1
+        assert engine.report.tick == 1
+        assert len(engine.delivered) == 0
+
+    # A second tick cannot be opened while the current one is waiting.
+    with pytest.raises(RingError):
+        engine.tick()
+
+    # Submitting during the wait works and the frame lands in the pending
+    # list immediately; it cannot occupy a queue slot this tick.
+    extra = engine.submit(0, "during-wait", frame_id="WAIT1")
+    with engine.lock:
+        assert engine.pending[0][-1] is extra
+        assert all(extra is not f for q in engine.queues for f in q)
+        # Tick 2's admission was planned before submission, so the frame
+        # remains pending after the tick commits as well.
+    assert not done.is_set()
+
+    engine.resume_pause()
+    assert done.wait(timeout=5)
+    t.join(timeout=5)
+    report = box["report"]
+    assert report.tick == 2
+    assert {e.kind for e in report.events} == {"deliver"}
+    assert len(engine.delivered) == 3
+    with engine.lock:
+        assert engine.pending[0][-1] is extra
+        assert all(extra is not f for q in engine.queues for f in q)
+        assert engine.pause_status()["paused_egress"] is None
+        assert engine.pause_status()["armed"] == []
+    engine.close()
+
+
+def test_wait_on_last_frame_delivery_then_appended_frames_are_drained():
+    engine = RingEngine([2, 2, 2], udp=True, pause_timeout=10)
+    engine.submit(0, "only-frame", frame_id="LAST")
+    engine.tick()  # admit + first hop: frame now hop-1 in egress 1
+    assert engine.queues[1][0].id == "LAST"
+
+    # Pause the receiving egress of the final hop (egress 2 = sw-c).
+    engine.arm_pause(2)
+    done = threading.Event()
+    box = {}
+
+    def run_tick():
+        box["report"] = engine.tick()
+        done.set()
+
+    t = threading.Thread(target=run_tick, daemon=True)
+    t.start()
+    _wait_until(lambda: engine.snapshot()["pause"]["paused_egress"] == 2)
+    assert engine.snapshot()["pause"]["paused_frame"]["id"] == "LAST"
+
+    # While the last frame's delivery is waiting, append more frames.
+    appended = []
+    for k in range(3):
+        appended.append(
+            engine.submit(0, f"appended-{k}", frame_id=f"APP{k}").id
+        )
+    state = engine.snapshot()
+    assert state["tick"] == 1  # last complete tick, tick 2 not committed
+    assert state["delivered_count"] == 0
+    assert [f["id"] for f in state["pending"][0]["frames"]] == appended
+
+    engine.resume_pause()
+    assert done.wait(timeout=5)
+    t.join(timeout=5)
+    assert box["report"].tick == 2
+    assert [f.id for f in engine.delivered] == ["LAST"]
+    # The appended frames still have to be delivered: not "done" yet.
+    assert engine.has_work()
+    assert not engine.delivered_ids.intersection(appended)
+
+    # Continuous driving (the drain button) must send them before reporting
+    # completion.
+    while engine.has_work():
+        report = engine.tick()
+        assert not report.stalled
+    delivered = [f.id for f in engine.delivered]
+    assert delivered[0] == "LAST"
+    assert set(appended).issubset(delivered)
+    assert engine.order_violations() == []
+    engine.close()
+
+
+def test_pause_is_one_shot_and_skip_keeps_arm_armed():
+    # Single source: tick 1 admit+hop (lands on egress 1); tick 2 delivers
+    # (lands on egress 2).  Arming egress 2 before tick 1 must NOT fire then.
+    engine = RingEngine([2, 2, 2], udp=True)
+    engine.submit(0, "one", frame_id="X")
+    engine.arm_pause(2)
+
+    done = threading.Event()
+    box = {}
+
+    def run_tick():
+        box["report"] = engine.tick()
+        done.set()
+
+    t = threading.Thread(target=run_tick)
+    t.start()
+    assert done.wait(timeout=5)
+    t.join(timeout=5)
+    with engine.lock:
+        assert engine.pause_status()["armed"] == [2]
+        assert engine.pause_status()["paused_egress"] is None
+    assert engine.queues[1][0].id == "X"
+
+    # Tick 2 crosses into egress 2 and now blocks there.
+    t2 = threading.Thread(target=run_tick)
+    t2.start()
+    _wait_until(lambda: engine.snapshot()["pause"]["paused_egress"] == 2)
+    engine.resume_pause()
+    assert done.wait(timeout=5)
+    t2.join(timeout=5)
+    assert [f.id for f in engine.delivered] == ["X"]
+    engine.close()
+
+
+def test_resume_disarms_idle_pause_and_rejects_unknown_wait():
+    engine = RingEngine([2, 2, 2], udp=False)
+    engine.arm_pause(0)
+    status = engine.resume_pause(0)
+    assert status["armed"] == []
+    with pytest.raises(ValidationError):
+        engine.resume_pause(0)
+
+
+def test_pause_validation_and_timeout():
+    engine = RingEngine([2, 2, 2], udp=True)
+    with pytest.raises(ValidationError):
+        engine.arm_pause(3)
+    timed = RingEngine([2, 2, 2], udp=True, pause_timeout=0.05)
+    timed.arm_pause(1)
+    timed.submit(0, "tick", frame_id="T")
+    with pytest.raises(TimeoutError):
+        timed.tick()
+    with timed.lock:
+        assert timed.tick_active is False
+        assert timed.paused_egress is None
+    # The gate is released again: a fresh tick without a pause works.
+    timed.tick()
+    timed.close()
+    engine.close()
